@@ -1,6 +1,9 @@
 """The review agent as a LangGraph workflow:
 
-    fetch_pr -> parse_diffs -> review_files -> validate -> (post_review | END)
+    fetch_pr -> parse_diffs -> review_files -> validate -> [post_review] -> [notify] -> END
+
+post_review runs only when not a dry run and some comment survived the guardrails.
+notify (Microsoft Teams) runs on every non-dry run when a notifier is configured.
 """
 
 from __future__ import annotations
@@ -11,10 +14,11 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from .cache import ReviewCache
+from .cache import ReviewCache, RunLog
 from .diff_parser import parse_patch
 from .github_client import GitHubClient
 from .llm import Reviewer
+from .teams import TeamsNotifier
 from .models import FileDiff, ReviewComment
 from .validate import ValidationReport, validate_comments
 
@@ -30,12 +34,15 @@ class ReviewState(TypedDict, total=False):
     number: int
     dry_run: bool
     head_sha: str
+    web_url: str
+    title: str
     files: list[dict]
     diffs: dict[str, FileDiff]
     skipped: list[str]
     raw_comments: list[ReviewComment]
     report: ValidationReport
     posted: bool
+    notified: bool
     stats: dict[str, Any]
 
 
@@ -53,11 +60,17 @@ def build_graph(
     cache: ReviewCache | None = None,
     min_severity: str = "low",
     max_per_file: int = 5,
+    notifier: TeamsNotifier | None = None,
 ):
     def fetch_pr(state: ReviewState) -> ReviewState:
         pr = github.get_pull_request(state["repo"], state["number"])
         files = github.list_pr_files(state["repo"], state["number"])
-        return {"head_sha": pr["head"]["sha"], "files": files}
+        return {
+            "head_sha": pr["head"]["sha"],
+            "web_url": pr.get("html_url", ""),
+            "title": pr.get("title", ""),
+            "files": files,
+        }
 
     def parse_diffs(state: ReviewState) -> ReviewState:
         diffs: dict[str, FileDiff] = {}
@@ -109,10 +122,29 @@ def build_graph(
         github.post_review(state["repo"], state["number"], state["head_sha"], report.kept, summary)
         return {"posted": True}
 
+    def notify(state: ReviewState) -> ReviewState:
+        """Tell the team's channel what the agent found, even when it found nothing."""
+        report = state["report"]
+        name = state.get("title") or f"{state['repo']} #{state['number']}"
+        facts = {
+            "Repository": state["repo"],
+            "Files reviewed": len(state["diffs"]),
+            "Comments posted": len(report.kept) if state.get("posted") else 0,
+            "Dropped by guardrails": report.dropped_total,
+        }
+        top = [f"{c.path}:{c.line} ({c.severity}) {c.message}" for c in report.kept[:3]]
+        notifier.send(f"AI review: {name}", state.get("web_url", ""), facts, top)
+        return {"notified": True}
+
     def route_after_validate(state: ReviewState) -> str:
-        if state.get("dry_run", True) or not state["report"].kept:
+        if state.get("dry_run", True):
             return "done"
-        return "post"
+        if state["report"].kept:
+            return "post"
+        return "notify" if notifier else "done"
+
+    def route_after_post(state: ReviewState) -> str:
+        return "notify" if notifier else "done"
 
     graph = StateGraph(ReviewState)
     graph.add_node("fetch_pr", fetch_pr)
@@ -120,12 +152,16 @@ def build_graph(
     graph.add_node("review_files", review_files)
     graph.add_node("validate", validate)
     graph.add_node("post_review", post_review)
+    graph.add_node("notify", notify)
     graph.set_entry_point("fetch_pr")
     graph.add_edge("fetch_pr", "parse_diffs")
     graph.add_edge("parse_diffs", "review_files")
     graph.add_edge("review_files", "validate")
-    graph.add_conditional_edges("validate", route_after_validate, {"post": "post_review", "done": END})
-    graph.add_edge("post_review", END)
+    graph.add_conditional_edges(
+        "validate", route_after_validate, {"post": "post_review", "notify": "notify", "done": END}
+    )
+    graph.add_conditional_edges("post_review", route_after_post, {"notify": "notify", "done": END})
+    graph.add_edge("notify", END)
     return graph.compile()
 
 
@@ -136,7 +172,16 @@ def run_review(
     reviewer: Reviewer,
     cache: ReviewCache | None = None,
     dry_run: bool = True,
+    run_log: RunLog | None = None,
+    host: str = "github",
     **kwargs,
 ) -> ReviewState:
     app = build_graph(github, reviewer, cache, **kwargs)
-    return app.invoke({"repo": repo, "number": number, "dry_run": dry_run, "posted": False})
+    state = app.invoke(
+        {"repo": repo, "number": number, "dry_run": dry_run, "posted": False, "notified": False}
+    )
+    if run_log is not None and not dry_run:
+        report = state["report"]
+        run_log.record(host, repo, number, state["stats"], len(report.kept), report.dropped_total,
+                       state.get("posted", False))
+    return state

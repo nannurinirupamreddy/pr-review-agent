@@ -73,3 +73,39 @@ def test_should_skip_large_and_generated_files():
     assert should_skip("a.py", "x" * 30_000)
     assert should_skip("dist/app.js", "@@")
     assert not should_skip("src/app.py", "@@ -1 +1 @@\n+x")
+
+
+class FakeNotifier:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, title, link, facts, top_comments):
+        self.sent.append((title, link, facts, top_comments))
+
+
+def test_teams_summary_sent_after_posting():
+    notifier = FakeNotifier()
+    state = run_review("o/r", 1, FakeGitHub(FILES), REVIEWER, dry_run=False, notifier=notifier)
+    title, link, facts, top = notifier.sent[0]
+    assert state["notified"] is True and facts["Comments posted"] == 1
+    assert facts["Dropped by guardrails"] == 1 and top == ["app/a.py:2 (high) Division by zero."]
+
+
+def test_teams_told_when_nothing_was_found_but_not_on_dry_runs():
+    notifier = FakeNotifier()
+    run_review("o/r", 1, FakeGitHub(FILES), FakeReviewer({}), dry_run=False, notifier=notifier)
+    assert notifier.sent[0][2]["Comments posted"] == 0
+    run_review("o/r", 1, FakeGitHub(FILES), REVIEWER, dry_run=True, notifier=notifier)
+    assert len(notifier.sent) == 1
+
+
+def test_run_log_records_only_real_reviews(tmp_path):
+    from pr_review_agent.cache import RunLog
+
+    log = RunLog(tmp_path / "runs.sqlite3")
+    run_review("o/r", 1, FakeGitHub(FILES), REVIEWER, dry_run=True, run_log=log)
+    run_review("o/r", 1, FakeGitHub(FILES), REVIEWER, dry_run=False, run_log=log, host="gitlab")
+    run_review("o/r", 2, FakeGitHub(FILES), FakeReviewer({}), dry_run=False, run_log=log, host="gitlab")
+    summary = log.summary()
+    assert summary["reviews_run"] == 2 and summary["merge_requests_reviewed"] == 2
+    assert summary["comments_posted"] == 1 and summary["comments_dropped_by_guardrails"] == 1

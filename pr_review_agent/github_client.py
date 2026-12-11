@@ -8,17 +8,24 @@ from typing import Callable
 
 import requests
 
+from .http import ApiError, RestClient
 from .models import ReviewComment
 
 API = "https://api.github.com"
-RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
-class GitHubError(RuntimeError):
+class GitHubError(ApiError):
     pass
 
 
-class GitHubClient:
+def format_comment(c: ReviewComment) -> str:
+    return f"**{c.severity.upper()} · {c.category.replace('_', ' ')}**: {c.message}"
+
+
+class GitHubClient(RestClient):
+    service = "GitHub"
+    error = GitHubError
+
     def __init__(
         self,
         token: str | None = None,
@@ -26,10 +33,8 @@ class GitHubClient:
         max_retries: int = 3,
         sleep: Callable[[float], None] = time.sleep,
     ):
+        super().__init__(session=session, max_retries=max_retries, sleep=sleep)
         self.token = token or os.environ.get("GITHUB_TOKEN")
-        self.session = session or requests.Session()
-        self.max_retries = max_retries
-        self.sleep = sleep
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -39,26 +44,6 @@ class GitHubClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
-
-    def _request(self, method: str, url: str, **kwargs) -> requests.Response:
-        """Send a request, retrying rate limits and server errors with exponential backoff."""
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = self.session.request(
-                    method, url, headers=self._headers(), timeout=30, **kwargs
-                )
-            except requests.ConnectionError as err:
-                if attempt == self.max_retries:
-                    raise GitHubError(f"Could not reach GitHub: {err}") from err
-            else:
-                if response.status_code not in RETRY_STATUS:
-                    if response.status_code >= 400:
-                        raise GitHubError(f"{method} {url} -> {response.status_code}: {response.text[:200]}")
-                    return response
-                if attempt == self.max_retries:
-                    raise GitHubError(f"{method} {url} kept failing with {response.status_code}")
-            self.sleep(2**attempt)
-        raise GitHubError("unreachable")
 
     def get_pull_request(self, repo: str, number: int) -> dict:
         return self._request("GET", f"{API}/repos/{repo}/pulls/{number}").json()
@@ -86,12 +71,7 @@ class GitHubClient:
             "event": "COMMENT",  # never approve or request changes: a human stays in charge
             "body": summary,
             "comments": [
-                {
-                    "path": c.path,
-                    "line": c.line,
-                    "side": "RIGHT",
-                    "body": f"**{c.severity.upper()} · {c.category.replace('_', ' ')}**: {c.message}",
-                }
+                {"path": c.path, "line": c.line, "side": "RIGHT", "body": format_comment(c)}
                 for c in comments
             ],
         }

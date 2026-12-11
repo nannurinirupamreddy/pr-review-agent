@@ -1,0 +1,12 @@
+# Copy this file into a GitLab project to review every merge request.
+# Add GITLAB_TOKEN (a project access token with the "api" scope), GEMINI_API_KEY and,
+# optionally, TEAMS_WEBHOOK_URL under Settings > CI/CD > Variables (masked).
+ai-review:
+  image: python:3.12-slim
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - pip install --quiet "git+https://github.com/nannurinirupamreddy/pr-review-agent.git"
+    - export GITLAB_URL="$CI_SERVER_URL"
+    - TEAMS_FLAG=""; if [ -n "$TEAMS_WEBHOOK_URL" ]; then TEAMS_FLAG="--teams"; fi
+    - pr-review review "$CI_PROJECT_PATH" "$CI_MERGE_REQUEST_IID" --gitlab --post --no-cache $TEAMS_FLAG
