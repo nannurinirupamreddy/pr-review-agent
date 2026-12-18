@@ -58,7 +58,19 @@ This writes `eval/results.md` and `eval/results.json` with precision, recall, F1
 
 ### Results
 
-Run `pr-review eval` and paste the table from `eval/results.md` here.
+Run on December 18, 2026 with `gemini-2.5-flash` at temperature 0:
+
+| Metric | Value |
+|---|---|
+| Labeled issues found (recall) | 13 of 13 (1.000) |
+| Kept comments that were correct (precision) | 13 of 13 (1.000) |
+| Clean diffs wrongly flagged | 0 of 3 |
+| Draft comments dropped by guardrails | 0 |
+| Average seconds per file | 5.85 |
+
+Every one of the 13 seeded issues was found on the right line and in the right category, and the 3 clean diffs got no comments.
+
+**What this does and does not show.** The 16 diffs are short and each holds one textbook bug that I wrote myself, so this is a check that the pipeline works end to end, not a measure of how the agent does on real pull requests. Real diffs are longer and messier, and their bugs are subtler. The guardrails dropped nothing on this run because the model never commented on a line the diff did not add; they are covered by unit tests instead. The next step is a harder set: longer diffs, several issues per file, and bugs taken from real open-source fixes.
 
 The labels live in `eval/build_dataset.py`, where each issue is marked inline with `#!category`. Line numbers are computed from the patch, so labels cannot drift. Add a case there and rerun `python eval/build_dataset.py`.
 
